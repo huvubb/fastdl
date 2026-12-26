@@ -17,8 +17,10 @@
 ### 通过 winget 安装（推荐）
 
 ```powershell
-winget install huvubb.fastdl
+winget install fastdl
 ```
+
+（完整包 ID 为 `huvubb.FastDL`）
 
 ### 从源码编译（Windows）
 
