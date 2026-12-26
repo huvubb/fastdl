@@ -20,7 +20,7 @@
 winget install fastdl
 ```
 
-（完整包 ID 为 `huvubb.FastDL`）
+（完整包 ID 为 `huvubb.fastdl`）
 
 ### 从源码编译（Windows）
 
