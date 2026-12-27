@@ -1,5 +1,7 @@
 # fastdl —— C++ 原生多线程直链高速下载工具
 
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=cplusplus) ![Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows) ![Size](https://img.shields.io/badge/Single%20EXE-1.69%20MB-2EE679?style=flat-square) ![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)
+
 对抗限速的正当开源方案：**纯 C++20 + Windows 原生 API（Winsock2 / SChannel / IP Helper / CNG）编写的独立下载工具**，零外部依赖，单文件 `fastdl.exe` 开箱即用。
 
 ## 核心特性
@@ -14,13 +16,20 @@
 
 ## 安装
 
-### 通过 winget 安装（推荐）
+### 方式一：直接下载单文件（免安装 · 仅 1.69 MB，推荐即刻体验）
+
+前往 [GitHub Releases](https://github.com/huvubb/fastdl/releases/latest) 下载最新的单个 `fastdl.exe`（仅 **1.69 MB**，零外部依赖）。
+
+- **零参数交互式使用**：下载后直接**双击运行 `fastdl.exe`**，粘贴下载链接并按回车即可满速开下。
+- **关于 Windows SmartScreen 提示**：由于本项目为个人开源免费软件，未购买商业代码签名证书，首次运行可能弹出“Windows 已保护你的电脑”，点击「更多信息 → 仍要运行」即可；亦可通过下方说明自行从源码编译核验。
+
+### 方式二：通过 winget 安装
 
 ```powershell
 winget install fastdl
 ```
 
-（完整包 ID 为 `huvubb.fastdl`）
+> 注：完整包 ID 为 `huvubb.fastdl`（若刚发布的新版仍在 `winget-pkgs` 审核同步中，请优先使用上方 Releases 单文件）。
 
 ### 从源码编译（Windows）
 
