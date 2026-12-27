@@ -17,6 +17,7 @@ public:
                                 std::vector<std::string> detail_names = {});
 
     void add(int64_t delta, const std::string& rate_key = "", double rate_val = 0.0);
+    void set_done(int64_t val);
     int64_t done() const { return done_.load(std::memory_order_relaxed); }
     double current_rate() const { return current_rate_.load(std::memory_order_relaxed); }
 

@@ -15,7 +15,7 @@ public:
 
 struct DirectOptions {
     std::string dest_dir = ".";
-    int threads = 128;
+    int threads = 32;
     int64_t chunk_size = 0; // 0 = 自动
     bool resume = true;
     std::string engine = "native"; // "native" | "aria2"

@@ -18,11 +18,22 @@ SingleLineProgress::SingleLineProgress(int64_t total, std::string label,
 }
 
 void SingleLineProgress::add(int64_t delta, const std::string& rate_key, double rate_val) {
-    done_.fetch_add(delta, std::memory_order_relaxed);
+    int64_t cur = done_.fetch_add(delta, std::memory_order_relaxed) + delta;
+    if (total_ > 0 && cur > total_) {
+        done_.store(total_, std::memory_order_relaxed);
+    } else if (cur < 0) {
+        done_.store(0, std::memory_order_relaxed);
+    }
     if (!rate_key.empty()) {
         std::lock_guard<std::mutex> lk(mu_);
         rates_[rate_key] = rate_val;
     }
+}
+
+void SingleLineProgress::set_done(int64_t val) {
+    if (val < 0) val = 0;
+    if (total_ > 0 && val > total_) val = total_;
+    done_.store(val, std::memory_order_relaxed);
 }
 
 double SingleLineProgress::compute_rate() {
@@ -36,7 +47,7 @@ double SingleLineProgress::compute_rate() {
     }
     auto [t0, d0] = samples_.front();
     double dt = now - t0;
-    return dt > 0.0 ? static_cast<double>(cur - d0) / dt : 0.0;
+    return (dt > 0.0 && cur >= d0) ? static_cast<double>(cur - d0) / dt : 0.0;
 }
 
 std::string SingleLineProgress::render() {

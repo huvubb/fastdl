@@ -11,7 +11,7 @@ struct Config {
     std::vector<uint8_t> userhash;                       // 16 字节身份标识
     uint16_t tcp_port = 4662;                            // 广告端口
     std::vector<std::pair<std::string, uint16_t>> servers;
-    int threads = 128;
+    int threads = 32;
     int max_sources = 6;
     std::string download_dir;
     std::string iface_ip;

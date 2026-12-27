@@ -28,7 +28,7 @@ Config load_config(const std::string& path_in) {
                 if (auto h = from_hex(v->as_string())) cfg.userhash = *h;
             }
             if (auto v = root.get("tcp_port")) cfg.tcp_port = static_cast<uint16_t>(v->as_int(4662));
-            if (auto v = root.get("threads")) cfg.threads = static_cast<int>(v->as_int(128));
+            if (auto v = root.get("threads")) cfg.threads = static_cast<int>(v->as_int(32));
             if (auto v = root.get("max_sources")) cfg.max_sources = static_cast<int>(v->as_int(6));
             if (auto v = root.get("servers"); v && v->is_array()) {
                 for (const auto& item : v->as_array()) {

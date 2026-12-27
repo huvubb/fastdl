@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -34,19 +35,18 @@ namespace fastdl {
 
 namespace {
 
-constexpr int64_t CHUNK_SIZE = 128LL << 20;
-constexpr int64_t MIN_CHUNK = 2LL << 20;
-constexpr int MAX_CHUNK_RETRIES = 4;
-constexpr int MAX_CONNECT_RETRIES = 2;
-constexpr int READ_TIMEOUT_CAP = 10;
+constexpr int64_t MIN_INIT_CHUNK = 2LL << 20;   // 初始分片下限 2 MiB
+constexpr int64_t MIN_SPLIT_REM = 512LL << 10;  // 动态切尾最小剩余 512 KiB
+constexpr size_t WRITE_BUF_SIZE = 256 << 10;    // 每线程写缓冲 256 KiB（消灭逐包 flush）
+constexpr int READ_TIMEOUT_CAP = 8;             // 无数据 8s 超时，快速释放僵死连接
+constexpr int MAX_SEG_HARD_RETRIES = 8;         // 硬故障最大重试次数
+constexpr int MAX_SEG_STALL_RETRIES = 10;       // 慢连熔断最大换线次数
 
-// curl 兜底参数
-constexpr double CURL_ASSIST_RATE = static_cast<double>(2 << 20);
-constexpr double CURL_ASSIST_TRIGGER = 5.0;
-constexpr double CURL_RECOVER_RATE = static_cast<double>(8 << 20);
-constexpr double CURL_RECOVER_GRACE = 15.0;
-constexpr int CURL_MAX_CONCURRENT = 12;
-constexpr double CURL_RESPAWN_COOLDOWN = 15.0;
+// 慢连接实时熔断参数（彻底消灭最后 20% 掉到 10KB/s）
+constexpr double STALL_GRACE_SEC = 3.0;         // 建连后给 3s 慢启动预热
+constexpr double STALL_WINDOW_SEC = 2.5;        // 滑动测速窗口 2.5s
+constexpr double STALL_MIN_BPS = 64.0 * 1024.0; // 单连接低于 64 KB/s 视为僵尸慢连接
+constexpr double HEDGE_DELAY_SEC = 1.5;         // 小尾巴超过 1.5s 未完 → 发起双连竞赛
 
 // GitHub 镜像加速参数
 constexpr int64_t GH_PROBE_BYTES = 1LL << 20;
@@ -65,14 +65,6 @@ const std::vector<std::string>& gh_mirrors() {
         "https://gh-proxy.com",
     };
     return m;
-}
-
-int64_t auto_chunk_size(int64_t size, int threads) {
-    if (size <= 0) return CHUNK_SIZE;
-    int64_t want = std::max(1, threads);
-    int64_t cs = size / want;
-    cs = std::max(MIN_CHUNK, std::min(CHUNK_SIZE, cs));
-    return std::max(MIN_CHUNK, (cs / MIN_CHUNK) * MIN_CHUNK);
 }
 
 bool is_loopback_url(const std::string& url) {
@@ -156,7 +148,6 @@ std::string canonicalize_github_asset(const std::string& url) {
         u.path.find("github-production-release-asset") == std::string::npos) {
         return {};
     }
-    // path: /github-production-release-asset-xxxxx/<repo_id>/...
     std::string p = u.path;
     while (!p.empty() && p.front() == '/') p.erase(p.begin());
     auto s1 = p.find('/');
@@ -338,6 +329,8 @@ class RateLimiter {
 public:
     explicit RateLimiter(double limit_bps) : limit_(limit_bps), next_time_(monotonic_seconds()) {}
 
+    double limit_bps() const { return limit_; }
+
     void wait(size_t n) {
         if (limit_ <= 0.0 || n == 0) return;
         double wait_sec = 0.0;
@@ -462,16 +455,6 @@ ProbeResult probe_url(const std::string& url, int timeout,
     return pr;
 }
 
-std::pair<int64_t, int64_t> chunk_range(int index, int64_t chunk_size, int64_t size) {
-    int64_t start = static_cast<int64_t>(index) * chunk_size;
-    int64_t end = std::min(start + chunk_size, size);
-    return {start, end};
-}
-
-fs::path part_path(const fs::path& workdir, int index) {
-    return workdir / (".part." + std::to_string(index));
-}
-
 int64_t file_size_or_zero(const fs::path& p) {
     std::error_code ec;
     if (!fs::exists(p, ec)) return 0;
@@ -523,15 +506,6 @@ std::string github_expected_digest(const std::string& url) {
     return {};
 }
 
-std::string resolve_curl_exe() {
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = SearchPathW(nullptr, L"curl.exe", nullptr, static_cast<DWORD>(std::size(buf)), buf, nullptr);
-    if (n > 0 && n < std::size(buf)) {
-        return wide_to_utf8(std::wstring(buf, n));
-    }
-    return {};
-}
-
 std::string quote_win_arg(const std::string& arg) {
     if (arg.empty()) return "\"\"";
     if (arg.find_first_of(" \t\"") == std::string::npos) return arg;
@@ -544,135 +518,60 @@ std::string quote_win_arg(const std::string& arg) {
     return out;
 }
 
-void fetch_chunk(const std::string& url, int index, int64_t size, int64_t chunk_size,
-                 bool resume, int timeout, SingleLineProgress& progress,
-                 std::atomic<bool>* stop, const fs::path& workdir,
-                 const std::map<std::string, std::string>& headers,
-                 const std::string& proxy, const std::string& source_ip,
-                 RateLimiter* limiter,
-                 std::mutex& yield_mu, std::map<int, bool>& yield_flags) {
-    auto [start, end] = chunk_range(index, chunk_size, size);
-    int64_t expect = end - start;
-    fs::path pp = part_path(workdir, index);
-    int64_t existing = resume ? file_size_or_zero(pp) : 0;
-    if (existing > expect) {
-        std::error_code ec;
-        fs::resize_file(pp, static_cast<uintmax_t>(expect), ec);
-        existing = expect;
+// 预分配单文件：支持多线程零锁 OVERLAPPED 偏移随机写
+bool preallocate_file(const fs::path& path, int64_t size, bool keep_existing) {
+    std::wstring wp = path.wstring();
+    DWORD disp = keep_existing ? OPEN_ALWAYS : CREATE_ALWAYS;
+    HANDLE h = CreateFileW(wp.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER cur_sz{};
+    GetFileSizeEx(h, &cur_sz);
+    if (!keep_existing || cur_sz.QuadPart != size) {
+        LARGE_INTEGER li{};
+        li.QuadPart = size;
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
+            CloseHandle(h);
+            return false;
+        }
     }
-    if (existing >= expect) return;
-
-    uint64_t free_sp = disk_free(from_path(workdir));
-    if (free_sp > 0 && free_sp < static_cast<uint64_t>((expect - existing) + (1LL << 20))) {
-        throw DownloadError("磁盘空间不足");
-    }
-
-    HttpRequestOptions opt;
-    opt.headers = headers;
-    opt.headers["Accept-Encoding"] = "identity";
-    opt.headers["Range"] = "bytes=" + std::to_string(start + existing) + "-" + std::to_string(end - 1);
-    opt.proxy = proxy;
-    opt.source_ip = source_ip;
-    opt.connect_timeout_sec = std::min(timeout, 10);
-    opt.read_timeout_sec = std::min(timeout, READ_TIMEOUT_CAP);
-    opt.stop = stop;
-
-    int64_t got = 0;
-    bool yielded = false;
-    bool stopped = false;
-    std::string hdr_err;
-
-    std::ofstream f;
-    bool opened = false;
-
-    auto is_yielded = [&]() {
-        std::lock_guard<std::mutex> lk(yield_mu);
-        auto it = yield_flags.find(index);
-        return it != yield_flags.end() && it->second;
-    };
-
-    try {
-        http_get_stream(url, opt,
-            [&](const HttpResponse& r) -> bool {
-                if (r.status_code == 416) {
-                    std::error_code ec;
-                    fs::remove(pp, ec);
-                    hdr_err = "chunk " + std::to_string(index) + " 416";
-                    return false;
-                }
-                if (r.status_code == 200) {
-                    hdr_err = "chunk " + std::to_string(index) + " 服务器无视 Range(200)";
-                    return false;
-                }
-                if (r.status_code != 206) {
-                    hdr_err = "chunk " + std::to_string(index) + " HTTP " + std::to_string(r.status_code);
-                    return false;
-                }
-                auto mode = std::ios::binary | ((resume && existing > 0) ? std::ios::app : std::ios::trunc);
-                f.open(pp, mode);
-                if (!f) {
-                    hdr_err = "chunk " + std::to_string(index) + " 无法打开写入文件";
-                    return false;
-                }
-                opened = true;
-                return true;
-            },
-            [&](const uint8_t* data, size_t n) -> bool {
-                if (stop && stop->load()) { stopped = true; return false; }
-                if (is_yielded()) { yielded = true; return false; }
-                f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n));
-                f.flush();
-                if (!f) throw DownloadError("chunk " + std::to_string(index) + " 写盘失败");
-                got += static_cast<int64_t>(n);
-                if (limiter) limiter->wait(n);
-                progress.add(static_cast<int64_t>(n));
-                return true;
-            });
-    } catch (const HttpError& e) {
-        if (opened) f.close();
-        throw DownloadError("chunk " + std::to_string(index) + " 传输中断: " + e.what());
-    }
-    if (opened) f.close();
-
-    if (!hdr_err.empty()) throw DownloadError(hdr_err);
-    if (stopped) throw DownloadError("已停止");
-    if (yielded) throw DownloadError("chunk " + std::to_string(index) + " 已让位给 curl");
-    if (got < (expect - existing)) {
-        throw DownloadError("chunk " + std::to_string(index) + " 数据不足: " +
-                            std::to_string(got) + " < " + std::to_string(expect - existing));
-    }
-    if (got > (expect - existing)) {
-        throw DownloadError("chunk " + std::to_string(index) + " 数据超量: " +
-                            std::to_string(got) + " > " + std::to_string(expect - existing));
-    }
+    CloseHandle(h);
+    return true;
 }
 
-void merge_parts(const fs::path& dest, const fs::path& workdir, int n_chunks, int64_t size) {
-    std::ofstream out(dest, std::ios::binary | std::ios::trunc);
-    if (!out) throw DownloadError("无法创建最终文件: " + from_path(dest));
-    std::vector<char> buf(4 << 20);
-    for (int i = 0; i < n_chunks; ++i) {
-        fs::path src = part_path(workdir, i);
-        std::error_code ec;
-        if (!fs::exists(src, ec)) {
-            throw DownloadError("合并时缺少 .part." + std::to_string(i));
+bool write_at_offset(HANDLE h, int64_t offset, const uint8_t* data, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - done, 16 << 20));
+        uint64_t off = static_cast<uint64_t>(offset) + done;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+        DWORD written = 0;
+        if (!WriteFile(h, data + done, chunk, &written, &ov) || written == 0) {
+            return false;
         }
-        {
-            std::ifstream in(src, std::ios::binary);
-            while (in) {
-                in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-                auto got = in.gcount();
-                if (got > 0) out.write(buf.data(), got);
-            }
-        }
-        fs::remove(src, ec);
+        done += written;
     }
-    out.close();
-    int64_t actual = file_size_or_zero(dest);
-    if (actual != size) {
-        throw DownloadError("合并后大小不符: " + std::to_string(actual) + " != " + std::to_string(size));
-    }
+    return true;
 }
+
+// 动态区间任务：支持工作窃取（切尾）+ Hedged 双连竞赛 + 精准无溢出进度统计
+struct Segment {
+    int id = 0;
+    int64_t start = 0;
+    int64_t cur = 0;
+    int64_t end = 0;
+    int active_workers = 0;
+    double first_active_t = 0.0;
+    int hard_retries = 0;
+    int stall_retries = 0;
+    int chain_idx = 0;
+    bool failed = false;
+
+    bool done() const { return cur >= end; }
+    int64_t remaining() const { return std::max<int64_t>(0, end - cur); }
+};
 
 int download_aria2(const std::string& url, const DirectOptions& opts) {
     ParsedUrl u = parse_url(url);
@@ -802,51 +701,24 @@ int download_native(std::string url, const DirectOptions& opts) {
         chain = std::move(new_chain);
     }
 
-    int64_t chunk_size = opts.chunk_size > 0 ? opts.chunk_size : auto_chunk_size(pr->size, opts.threads);
     std::string fn = sanitize_filename(pr->filename.empty() ? "download" : pr->filename);
     fs::path dest_dir_p = to_path(opts.dest_dir);
     fs::path final_p = dest_dir_p / to_path(fn);
     fs::path workdir = dest_dir_p / to_path(fn + ".fastdl");
     fs::path dlmeta_path = workdir / ".dlmeta";
+    fs::path data_path = workdir / "data.bin";
 
-    std::optional<json::Value> meta;
     std::error_code ec;
-    if (opts.resume && fs::exists(dlmeta_path, ec)) {
-        if (auto txt = read_text_file(from_path(dlmeta_path))) {
-            try { meta = json::parse(*txt); } catch (...) {}
-        }
-    }
-    if (meta) {
-        std::string m_url = meta->get("url") ? meta->get("url")->as_string() : "";
-        int64_t m_size = meta->get("size") ? meta->get("size")->as_int(-1) : -1;
-        std::string m_etag = meta->get("etag") ? meta->get("etag")->as_string() : "";
-        bool same_file = (m_url == url && m_size == pr->size && m_etag == pr->etag);
-        if (!same_file) {
-            for (const auto& entry : fs::directory_iterator(workdir, ec)) {
-                std::string name = from_path(entry.path().filename());
-                if (name.rfind(".part.", 0) == 0) fs::remove(entry.path(), ec);
-            }
-            meta.reset();
-        } else {
-            int64_t old_cs = meta->get("chunk_size") ? meta->get("chunk_size")->as_int(0) : 0;
-            if (old_cs > 0 && old_cs != chunk_size) {
-                std::cout << "沿用未完成下载的 " << (old_cs >> 20) << "MiB 分片布局，保留已有进度\n";
-                chunk_size = old_cs;
-            }
-        }
-    }
-
     // 已存在完整文件则跳过
     if (opts.resume && pr->size > 0 && fs::exists(final_p, ec) &&
-        file_size_or_zero(final_p) == pr->size &&
-        (meta.has_value() || !fs::is_directory(workdir, ec))) {
+        file_size_or_zero(final_p) == pr->size && !fs::is_directory(workdir, ec)) {
         std::cout << "已存在完整文件（大小一致），跳过: " << from_path(final_p) << "\n";
-        cleanup_workdir(workdir);
         return 0;
     }
 
     if (pr->size == 0) {
         std::ofstream(final_p, std::ios::binary | std::ios::trunc).close();
+        cleanup_workdir(workdir);
         return 0;
     }
 
@@ -860,9 +732,9 @@ int download_native(std::string url, const DirectOptions& opts) {
             return 0;
         }
         int64_t have = opts.resume ? file_size_or_zero(part_file) : 0;
-        int retries = std::max(MAX_CHUNK_RETRIES, static_cast<int>(chain.size()) * 2);
+        int retries = std::max(MAX_SEG_HARD_RETRIES, static_cast<int>(chain.size()) * 2);
         SingleLineProgress progress(pr->size, fn + " ");
-        progress.add(have);
+        progress.set_done(have);
 
         for (int attempt = 0; attempt < retries; ++attempt) {
             if (opts.stop && opts.stop->load()) return 1;
@@ -883,7 +755,10 @@ int download_native(std::string url, const DirectOptions& opts) {
                 http_get_stream(use, ropt,
                     [&](const HttpResponse& r) -> bool {
                         bool resume_ok = (opts.resume && have > 0 && r.status_code == 206);
-                        if (!resume_ok) have = 0;
+                        if (!resume_ok) {
+                            have = 0;
+                            progress.set_done(0);
+                        }
                         auto mode = std::ios::binary | (resume_ok ? std::ios::app : std::ios::trunc);
                         f.open(part_file, mode);
                         opened = f.good();
@@ -894,7 +769,7 @@ int download_native(std::string url, const DirectOptions& opts) {
                         f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n));
                         have += static_cast<int64_t>(n);
                         if (limiter) limiter->wait(n);
-                        progress.add(static_cast<int64_t>(n));
+                        progress.set_done(have);
                         progress.paint();
                         return true;
                     });
@@ -906,7 +781,7 @@ int download_native(std::string url, const DirectOptions& opts) {
                     std::cout << "\n连接中断，进度已保留（.fastdl 文件续传）: " << e.what() << "\n";
                     return 1;
                 }
-                std::this_thread::sleep_for(std::chrono::seconds(std::min(1 << attempt, 15)));
+                std::this_thread::sleep_for(std::chrono::seconds(std::min(1 << attempt, 8)));
                 continue;
             }
             if (file_size_or_zero(part_file) == pr->size) {
@@ -920,373 +795,472 @@ int download_native(std::string url, const DirectOptions& opts) {
         return file_size_or_zero(final_p) == pr->size ? 0 : 1;
     }
 
-    // 分片多线程模式
-    int n_chunks = static_cast<int>((pr->size + chunk_size - 1) / chunk_size);
+    // ---------- 动态区间多线程引擎（零合并 + 动态切尾 + 慢连熔断 + Hedged 竞赛） ----------
     fs::create_directories(workdir, ec);
-    if (!meta) {
+    uint64_t free_sp = disk_free(from_path(workdir));
+    bool resumed_layout = false;
+    std::vector<std::unique_ptr<Segment>> segments;
+
+    if (opts.resume && fs::exists(dlmeta_path, ec) && fs::exists(data_path, ec) &&
+        file_size_or_zero(data_path) == pr->size) {
+        if (auto txt = read_text_file(from_path(dlmeta_path))) {
+            try {
+                auto meta = json::parse(*txt);
+                std::string m_url = meta.get("url") ? meta.get("url")->as_string() : "";
+                int64_t m_size = meta.get("size") ? meta.get("size")->as_int(-1) : -1;
+                std::string m_etag = meta.get("etag") ? meta.get("etag")->as_string() : "";
+                int m_ver = meta.get("v") ? static_cast<int>(meta.get("v")->as_int(0)) : 0;
+                if (m_ver == 2 && m_url == url && m_size == pr->size && m_etag == pr->etag) {
+                    if (auto* segs = meta.get("segments"); segs && segs->is_array() && !segs->as_array().empty()) {
+                        int idx = 0;
+                        for (const auto& s : segs->as_array()) {
+                            if (s.is_array() && s.as_array().size() >= 3) {
+                                auto sg = std::make_unique<Segment>();
+                                sg->id = idx++;
+                                sg->start = s.as_array()[0].as_int(0);
+                                sg->cur = std::clamp(s.as_array()[1].as_int(0), sg->start, pr->size);
+                                sg->end = std::clamp(s.as_array()[2].as_int(0), sg->cur, pr->size);
+                                segments.push_back(std::move(sg));
+                            }
+                        }
+                        if (!segments.empty()) resumed_layout = true;
+                    }
+                }
+            } catch (...) {
+                segments.clear();
+            }
+        }
+    }
+
+    int n_workers = std::clamp(opts.threads, 1, 128);
+    if (!resumed_layout) {
+        if (free_sp > 0 && free_sp < static_cast<uint64_t>(pr->size + (4LL << 20))) {
+            throw DownloadError("磁盘空间不足");
+        }
+        // 清理旧版本残余 .part.* 文件
+        for (const auto& entry : fs::directory_iterator(workdir, ec)) {
+            std::string name = from_path(entry.path().filename());
+            if (name.rfind(".part.", 0) == 0) fs::remove(entry.path(), ec);
+        }
+        if (!preallocate_file(data_path, pr->size, false)) {
+            throw DownloadError("无法预分配临时文件: " + from_path(data_path));
+        }
+        int64_t init_chunk = opts.chunk_size > 0
+            ? opts.chunk_size
+            : std::max(MIN_INIT_CHUNK, (pr->size + n_workers - 1) / n_workers);
+        int init_n = static_cast<int>((pr->size + init_chunk - 1) / init_chunk);
+        init_n = std::clamp(init_n, 1, n_workers);
+        int64_t step = (pr->size + init_n - 1) / init_n;
+        for (int i = 0; i < init_n; ++i) {
+            int64_t s = static_cast<int64_t>(i) * step;
+            if (s >= pr->size) break;
+            int64_t e = std::min(s + step, pr->size);
+            auto sg = std::make_unique<Segment>();
+            sg->id = i;
+            sg->start = s;
+            sg->cur = s;
+            sg->end = e;
+            segments.push_back(std::move(sg));
+        }
+    } else {
+        if (!preallocate_file(data_path, pr->size, true)) {
+            throw DownloadError("无法打开断点文件: " + from_path(data_path));
+        }
+    }
+
+    int actual_workers = std::min<int>(n_workers, std::max<int>(1, static_cast<int>((pr->size + MIN_SPLIT_REM - 1) / MIN_SPLIT_REM)));
+    std::cout << "动态分片：初始 " << segments.size() << " 段，" << actual_workers
+              << " 线程并行（动态切尾 + 慢连熔断 + 零合并直写）"
+              << (!pr->final_url.empty() ? "（重定向直链）" : "") << "\n";
+
+    std::mutex sched_mu;
+    int next_seg_id = static_cast<int>(segments.size());
+    std::atomic<int> active_worker_cnt{actual_workers};
+    std::atomic<int64_t> total_done_bytes{0};
+    {
+        int64_t init_done = 0;
+        for (const auto& sg : segments) init_done += (sg->cur - sg->start);
+        total_done_bytes.store(init_done, std::memory_order_relaxed);
+    }
+
+    SingleLineProgress progress(pr->size, fn + " ");
+    progress.set_done(total_done_bytes.load());
+
+    auto save_meta = [&]() {
+        json::Array arr;
+        {
+            std::lock_guard<std::mutex> lk(sched_mu);
+            for (const auto& sg : segments) {
+                json::Array item;
+                item.emplace_back(sg->start);
+                item.emplace_back(sg->cur);
+                item.emplace_back(sg->end);
+                arr.emplace_back(std::move(item));
+            }
+        }
         json::Object mo;
+        mo["v"] = static_cast<int64_t>(2);
         mo["url"] = url;
         mo["size"] = pr->size;
         mo["etag"] = pr->etag;
         mo["last_modified"] = pr->last_modified;
-        mo["chunk_size"] = chunk_size;
-        mo["n_chunks"] = n_chunks;
+        mo["segments"] = std::move(arr);
         write_text_file(from_path(dlmeta_path), json::dump(json::Value(std::move(mo))));
-    }
-    std::cout << "分片：" << n_chunks << " 块 × " << (chunk_size >> 20) << "MiB，"
-              << opts.threads << " 线程并行"
-              << (!pr->final_url.empty() ? "（已启用重定向直链）" : "") << "\n";
-
-    SingleLineProgress progress(pr->size, fn + " ");
-    // 已有断点进度计入 progress
-    if (opts.resume) {
-        int64_t already = 0;
-        for (int i = 0; i < n_chunks; ++i) {
-            auto [s, e] = chunk_range(i, chunk_size, pr->size);
-            already += std::min(file_size_or_zero(part_path(workdir, i)), e - s);
-        }
-        if (already > 0) progress.add(already);
-    }
-
-    // curl 兜底状态
-    std::string curl_exe = resolve_curl_exe();
-    struct CurlProc {
-        HANDLE hProcess = nullptr;
-        HANDLE hReadPipe = nullptr;
-        std::thread writer;
     };
-    std::mutex curl_mu;
-    std::map<int, std::unique_ptr<CurlProc>> curl_pool;
-    std::set<int> curl_owned;
-    std::map<int, bool> chunk_yield;
-    std::map<int, double> curl_cooldown;
-    std::atomic<int64_t> curl_bytes{0};
-    double stalled_since = -1.0;
-    double grace_deadline = -1.0;
-    std::deque<std::pair<double, int64_t>> fastdl_win;
-    double last_progress_t = monotonic_seconds();
-    int64_t last_done = progress.done();
+    save_meta();
 
-    auto stop_curls = [&]() {
-        std::vector<std::unique_ptr<CurlProc>> to_close;
-        {
-            std::lock_guard<std::mutex> lk(curl_mu);
-            for (auto& [_, cp] : curl_pool) to_close.push_back(std::move(cp));
-            curl_pool.clear();
-            curl_owned.clear();
-            chunk_yield.clear();
-            grace_deadline = -1.0;
-        }
-        for (auto& cp : to_close) {
-            if (cp->hProcess) TerminateProcess(cp->hProcess, 1);
-            if (cp->writer.joinable()) cp->writer.join();
-            if (cp->hReadPipe) CloseHandle(cp->hReadPipe);
-            if (cp->hProcess) CloseHandle(cp->hProcess);
-        }
+    struct ClaimedTask {
+        Segment* seg = nullptr;
+        bool hedged = false;
+        int chain_idx = 0;
+        int64_t req_start = 0;
+        int64_t req_end = 0;
     };
 
-    auto spawn_curl = [&](int idx) -> bool {
-        auto [start, end] = chunk_range(idx, chunk_size, pr->size);
-        int64_t expect = end - start;
-        if (file_size_or_zero(part_path(workdir, idx)) >= expect) return false;
-        {
-            std::lock_guard<std::mutex> lk(curl_mu);
-            chunk_yield[idx] = true;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        int64_t existing = file_size_or_zero(part_path(workdir, idx));
-        if (existing >= expect) {
-            std::lock_guard<std::mutex> lk(curl_mu);
-            chunk_yield.erase(idx);
-            return false;
-        }
-
-        std::vector<std::string> args = {
-            curl_exe, "-sS", "-L", "--fail", "--connect-timeout", "10",
-            "--speed-limit", "1024", "--speed-time", "30", "--retry", "2",
-            "-r", std::to_string(start + existing) + "-" + std::to_string(end - 1),
-            "-H", "Accept-Encoding: identity"
-        };
-        for (const auto& [k, v] : opts.headers) {
-            args.push_back("-H");
-            args.push_back(k + ": " + v);
-        }
-        if (!opts.proxy.empty()) {
-            args.push_back("-x");
-            args.push_back(opts.proxy);
-        }
-        args.push_back(fetch_url);
-
-        std::string cmdline;
-        for (size_t k = 0; k < args.size(); ++k) {
-            if (k) cmdline += " ";
-            cmdline += quote_win_arg(args[k]);
-        }
-
-        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-        HANDLE hRead = nullptr, hWrite = nullptr;
-        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
-            std::lock_guard<std::mutex> lk(curl_mu);
-            curl_cooldown[idx] = monotonic_seconds() + CURL_RESPAWN_COOLDOWN;
-            chunk_yield.erase(idx);
-            return false;
-        }
-        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-
-        HANDLE hNul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdOutput = hWrite;
-        si.hStdError = hNul;
-        si.hStdInput = nullptr;
-
-        PROCESS_INFORMATION pi{};
-        std::wstring wcmd = utf8_to_wide(cmdline);
-        BOOL created = CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE,
-                                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-        CloseHandle(hWrite);
-        if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
-        if (!created) {
-            CloseHandle(hRead);
-            std::lock_guard<std::mutex> lk(curl_mu);
-            curl_cooldown[idx] = monotonic_seconds() + CURL_RESPAWN_COOLDOWN;
-            chunk_yield.erase(idx);
-            return false;
-        }
-        CloseHandle(pi.hThread);
-
-        auto cp = std::make_unique<CurlProc>();
-        cp->hProcess = pi.hProcess;
-        cp->hReadPipe = hRead;
-        fs::path pp = part_path(workdir, idx);
-        HANDLE hp_copy = pi.hProcess;
-
-        cp->writer = std::thread([hRead, hp_copy, pp, existing, expect, &curl_bytes, &progress, lim = limiter.get()]() {
-            int64_t written = existing;
-            std::ofstream f(pp, std::ios::binary | std::ios::app);
-            std::vector<char> buf(256 << 10);
-            DWORD got = 0;
-            while (ReadFile(hRead, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) && got > 0) {
-                if (written + static_cast<int64_t>(got) > expect) {
-                    f.close();
-                    std::error_code ec2;
-                    fs::remove(pp, ec2);
-                    TerminateProcess(hp_copy, 1);
-                    return;
-                }
-                f.write(buf.data(), got);
-                f.flush();
-                written += got;
-                curl_bytes.fetch_add(got, std::memory_order_relaxed);
-                if (lim) lim->wait(got);
-                progress.add(got);
-            }
-        });
-
-        {
-            std::lock_guard<std::mutex> lk(curl_mu);
-            curl_pool[idx] = std::move(cp);
-            curl_owned.insert(idx);
-            curl_cooldown[idx] = monotonic_seconds() + CURL_RESPAWN_COOLDOWN;
-        }
-        return true;
-    };
-
-    auto curl_supervise = [&]() {
-        if (curl_exe.empty()) return;
+    auto claim_task = [&](ClaimedTask& out) -> int {
+        // 返回: 1=拿到任务, 0=暂无可偷任务但仍有活跃线程(等待), -1=全部完成或无任务可做(退出)
+        std::lock_guard<std::mutex> lk(sched_mu);
         double now = monotonic_seconds();
 
-        // 1) 收尸已结束的 curl
-        std::vector<std::pair<int, std::unique_ptr<CurlProc>>> finished;
-        {
-            std::lock_guard<std::mutex> lk(curl_mu);
-            for (auto it = curl_pool.begin(); it != curl_pool.end(); ) {
-                DWORD ec_proc = STILL_ACTIVE;
-                if (GetExitCodeProcess(it->second->hProcess, &ec_proc) && ec_proc != STILL_ACTIVE) {
-                    int idx = it->first;
-                    finished.emplace_back(idx, std::move(it->second));
-                    it = curl_pool.erase(it);
-                    curl_owned.erase(idx);
-                    chunk_yield.erase(idx);
-                } else {
-                    ++it;
+        // 1) 优先领一个未完成、无活跃线程且未彻底失败的段
+        for (auto& sp : segments) {
+            if (!sp->done() && !sp->failed && sp->active_workers == 0) {
+                sp->active_workers = 1;
+                sp->first_active_t = now;
+                out.seg = sp.get();
+                out.hedged = false;
+                out.chain_idx = sp->chain_idx;
+                out.req_start = sp->cur;
+                out.req_end = sp->end;
+                return 1;
+            }
+        }
+
+        // 2) 动态切尾（Work Stealing）：找剩余字节最多的活跃段，把它后半段劈出来！
+        Segment* best_split = nullptr;
+        int64_t best_rem = 0;
+        for (auto& sp : segments) {
+            if (!sp->done() && !sp->failed && sp->active_workers > 0) {
+                int64_t rem = sp->remaining();
+                if (rem >= MIN_SPLIT_REM * 2 && rem > best_rem) {
+                    best_rem = rem;
+                    best_split = sp.get();
                 }
             }
         }
-        for (auto& [idx, cp] : finished) {
-            if (cp->writer.joinable()) cp->writer.join();
-            if (cp->hReadPipe) CloseHandle(cp->hReadPipe);
-            if (cp->hProcess) CloseHandle(cp->hProcess);
-            auto [s, e] = chunk_range(idx, chunk_size, pr->size);
-            int64_t sz = file_size_or_zero(part_path(workdir, idx));
-            if (sz > e - s) {
-                std::error_code ec2;
-                fs::remove(part_path(workdir, idx), ec2);
-            } else if (sz >= e - s) {
-                std::cout << "\ncurl 兜底完成: 分片 " << idx << "\n" << std::flush;
-                last_progress_t = now;
-            }
+        if (best_split) {
+            int64_t half = (best_rem / 2) & ~65535LL;
+            if (half < MIN_SPLIT_REM) half = best_rem / 2;
+            int64_t mid = best_split->cur + half;
+            int64_t old_end = best_split->end;
+            best_split->end = mid;
+
+            auto ns = std::make_unique<Segment>();
+            ns->id = next_seg_id++;
+            ns->start = mid;
+            ns->cur = mid;
+            ns->end = old_end;
+            ns->active_workers = 1;
+            ns->first_active_t = now;
+            ns->chain_idx = (best_split->chain_idx + 1) % static_cast<int>(chain.size());
+            Segment* ptr = ns.get();
+            segments.push_back(std::move(ns));
+
+            out.seg = ptr;
+            out.hedged = false;
+            out.chain_idx = ptr->chain_idx;
+            out.req_start = ptr->cur;
+            out.req_end = ptr->end;
+            return 1;
         }
 
-        // 2) 速度监测
-        int64_t cur_done = progress.done();
-        if (cur_done > last_done) {
-            last_done = cur_done;
-            last_progress_t = now;
-        }
-        double rate = progress.current_rate();
-        int64_t fastdl_self = std::max<int64_t>(0, cur_done - curl_bytes.load(std::memory_order_relaxed));
-        fastdl_win.emplace_back(now, fastdl_self);
-        while (fastdl_win.size() > 1 && fastdl_win.front().first < now - 3.0) {
-            fastdl_win.pop_front();
-        }
-        double dt = now - fastdl_win.front().first;
-        double fastdl_rate = dt > 0.2 ? static_cast<double>(fastdl_win.back().second - fastdl_win.front().second) / dt : 0.0;
-
-        int n_curl = 0;
-        std::vector<int> pending;
-        {
-            std::lock_guard<std::mutex> lk(curl_mu);
-            n_curl = static_cast<int>(curl_pool.size());
-            for (int i = 0; i < n_chunks; ++i) {
-                if (curl_owned.count(i)) continue;
-                auto [s, e] = chunk_range(i, chunk_size, pr->size);
-                if (file_size_or_zero(part_path(workdir, i)) >= e - s) continue;
-                auto cd = curl_cooldown.find(i);
-                if (cd != curl_cooldown.end() && cd->second > now) continue;
-                pending.push_back(i);
-            }
-        }
-
-        // 3) 低速触发 curl 兜底（显式限速时不触发）
-        if (rate < CURL_ASSIST_RATE && !limiter && !pending.empty()) {
-            if (stalled_since < 0.0) stalled_since = now;
-            if (now - stalled_since >= CURL_ASSIST_TRIGGER && n_curl < CURL_MAX_CONCURRENT) {
-                int quota = CURL_MAX_CONCURRENT - n_curl;
-                for (int i : pending) {
-                    if (quota <= 0) break;
-                    if (spawn_curl(i)) {
-                        --quota;
-                        ++n_curl;
-                        char buf[160];
-                        std::snprintf(buf, sizeof(buf),
-                                      "\ncurl 兜底: 分片 %d 由 curl 接手（速度 %.2fMB/s 低于阈值，持续 %.0fs）\n",
-                                      i, rate / 1e6, CURL_ASSIST_TRIGGER);
-                        std::cout << buf << std::flush;
-                    }
+        // 3) 小尾巴竞赛（Hedged Request）：剩余 < 1MiB 不可再劈但卡了 >= 1.5s，加派 1 个竞赛线程抢下！
+        Segment* best_hedge = nullptr;
+        double oldest_t = now;
+        for (auto& sp : segments) {
+            if (!sp->done() && !sp->failed && sp->active_workers == 1 &&
+                now - sp->first_active_t >= HEDGE_DELAY_SEC) {
+                if (sp->first_active_t < oldest_t) {
+                    oldest_t = sp->first_active_t;
+                    best_hedge = sp.get();
                 }
             }
-        } else {
-            stalled_since = -1.0;
+        }
+        if (best_hedge) {
+            best_hedge->active_workers += 1;
+            out.seg = best_hedge;
+            out.hedged = true;
+            out.chain_idx = (best_hedge->chain_idx + 1) % static_cast<int>(chain.size());
+            out.req_start = best_hedge->cur;
+            out.req_end = best_hedge->end;
+            return 1;
         }
 
-        // 4) fastdl 自身速度恢复 → 宽限期后收队
-        if (n_curl > 0 && fastdl_rate > CURL_RECOVER_RATE) {
-            if (grace_deadline < 0.0) {
-                grace_deadline = now + CURL_RECOVER_GRACE;
-            } else if (now >= grace_deadline) {
-                char buf[160];
-                std::snprintf(buf, sizeof(buf),
-                              "\ncurl 收队: fastdl 速度已恢复（%.1fMB/s），宽限 %.0fs 结束\n",
-                              fastdl_rate / 1e6, CURL_RECOVER_GRACE);
-                std::cout << buf << std::flush;
-                stop_curls();
-            }
-        } else if (n_curl > 0) {
-            grace_deadline = -1.0;
+        // 4) 检查是否还有未完成且未失败的段
+        for (auto& sp : segments) {
+            if (!sp->done() && !sp->failed) return 0;
         }
+        return -1;
     };
 
-    // 工作线程池：动态认领分片任务
-    std::atomic<int> next_chunk{0};
-    std::atomic<int> active_workers{0};
-    int n_workers = std::min(std::max(1, opts.threads), n_chunks);
-    active_workers.store(n_workers);
-
+    std::atomic<int> stall_kills{0};
     std::vector<std::thread> workers;
-    workers.reserve(n_workers);
-    for (int w = 0; w < n_workers; ++w) {
-        workers.emplace_back([&]() {
-            struct DoneGuard { std::atomic<int>& a; ~DoneGuard() { a.fetch_sub(1); } } dg{active_workers};
-            while (true) {
-                if (opts.stop && opts.stop->load()) return;
-                int i = next_chunk.fetch_add(1);
-                if (i >= n_chunks) return;
+    workers.reserve(actual_workers);
 
-                int retries = std::max(MAX_CHUNK_RETRIES, static_cast<int>(chain.size()) * 2);
-                std::string last_err;
-                bool ok = false;
-                for (int attempt = 0; attempt < retries; ++attempt) {
-                    if (opts.stop && opts.stop->load()) return;
+    for (int w = 0; w < actual_workers; ++w) {
+        workers.emplace_back([&]() {
+            struct Guard { std::atomic<int>& a; ~Guard() { a.fetch_sub(1); } } dg{active_worker_cnt};
+            std::wstring wdp = data_path.wstring();
+            HANDLE hFile = CreateFileW(wdp.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE) return;
+
+            std::vector<uint8_t> wbuf;
+            wbuf.reserve(WRITE_BUF_SIZE + 65536);
+
+            while (true) {
+                if (opts.stop && opts.stop->load()) break;
+                ClaimedTask task;
+                int st = claim_task(task);
+                if (st < 0) break;
+                if (st == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                    continue;
+                }
+
+                Segment* seg = task.seg;
+                const std::string& use_url = chain[task.chain_idx % static_cast<int>(chain.size())];
+                int64_t pos = task.req_start;
+                int64_t wbuf_off = pos;
+                wbuf.clear();
+
+                bool stalled = false;
+                bool hard_err = false;
+                bool range_gone = false;
+                std::string err_msg;
+
+                auto flush_buf = [&]() -> bool {
+                    if (wbuf.empty()) return true;
+                    int64_t allow_end = 0;
                     {
-                        std::lock_guard<std::mutex> lk(curl_mu);
-                        if (curl_owned.count(i)) { ok = true; break; }
+                        std::lock_guard<std::mutex> lk(sched_mu);
+                        allow_end = seg->end;
                     }
-                    const std::string& use = chain[std::min(attempt / 2, static_cast<int>(chain.size()) - 1)];
-                    try {
-                        fetch_chunk(use, i, pr->size, chunk_size, opts.resume, opts.timeout,
-                                    progress, opts.stop, workdir, opts.headers, opts.proxy, source_ip,
-                                    limiter.get(), curl_mu, chunk_yield);
-                        ok = true;
-                        break;
-                    } catch (const DownloadError& e) {
-                        last_err = e.what();
-                        if (last_err.find("让位") != std::string::npos) { ok = true; break; }
-                        if (attempt == 0) {
-                            std::cout << "\n分片 " << i << " 首次请求失败，快速重连: " << last_err << "\n" << std::flush;
+                    int64_t allow = std::min<int64_t>(static_cast<int64_t>(wbuf.size()), allow_end - wbuf_off);
+                    if (allow <= 0) {
+                        wbuf.clear();
+                        return false; // 本段已被劈短/完成
+                    }
+                    if (!write_at_offset(hFile, wbuf_off, wbuf.data(), static_cast<size_t>(allow))) {
+                        hard_err = true;
+                        err_msg = "写盘失败";
+                        wbuf.clear();
+                        return false;
+                    }
+                    int64_t new_end = wbuf_off + allow;
+                    int64_t advance = 0;
+                    bool finished = false;
+                    {
+                        std::lock_guard<std::mutex> lk(sched_mu);
+                        int64_t clamped_new = std::min(new_end, seg->end);
+                        if (wbuf_off <= seg->cur && clamped_new > seg->cur) {
+                            advance = clamped_new - seg->cur;
+                            seg->cur = clamped_new;
                         }
-                        double delay = std::min(0.25 * (1 << attempt), 1.0);
-                        std::this_thread::sleep_for(std::chrono::duration<double>(delay));
+                        finished = (seg->cur >= seg->end || clamped_new >= seg->end);
+                    }
+                    if (advance > 0) {
+                        int64_t tot = total_done_bytes.fetch_add(advance, std::memory_order_relaxed) + advance;
+                        progress.set_done(tot);
+                    }
+                    wbuf.clear();
+                    wbuf_off = new_end;
+                    return !finished;
+                };
+
+                HttpRequestOptions ropt;
+                ropt.headers = opts.headers;
+                ropt.headers["Accept-Encoding"] = "identity";
+                ropt.headers["Range"] = "bytes=" + std::to_string(task.req_start) + "-" + std::to_string(task.req_end - 1);
+                ropt.proxy = opts.proxy;
+                ropt.source_ip = source_ip;
+                ropt.connect_timeout_sec = std::min(opts.timeout, 8);
+                ropt.read_timeout_sec = std::min(opts.timeout, READ_TIMEOUT_CAP);
+                ropt.stop = opts.stop;
+
+                double conn_t0 = monotonic_seconds();
+                int64_t conn_bytes = 0;
+                std::deque<std::pair<double, int64_t>> win;
+                win.emplace_back(conn_t0, 0);
+
+                try {
+                    http_get_stream(use_url, ropt,
+                        [&](const HttpResponse& r) -> bool {
+                            if (r.status_code != 206) {
+                                hard_err = true;
+                                err_msg = "HTTP " + std::to_string(r.status_code);
+                                return false;
+                            }
+                            conn_t0 = monotonic_seconds();
+                            win.clear();
+                            win.emplace_back(conn_t0, 0);
+                            return true;
+                        },
+                        [&](const uint8_t* data, size_t n) -> bool {
+                            if (opts.stop && opts.stop->load()) return false;
+                            if (limiter) limiter->wait(n);
+
+                            if (wbuf.empty()) wbuf_off = pos;
+                            wbuf.insert(wbuf.end(), data, data + n);
+                            pos += static_cast<int64_t>(n);
+                            conn_bytes += static_cast<int64_t>(n);
+
+                            bool need_flush = (wbuf.size() >= WRITE_BUF_SIZE);
+                            if (!need_flush) {
+                                int64_t cur_end = 0;
+                                bool already_done = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(sched_mu);
+                                    cur_end = seg->end;
+                                    already_done = seg->done();
+                                }
+                                if (already_done || pos >= cur_end) {
+                                    need_flush = true;
+                                }
+                            }
+                            if (need_flush) {
+                                if (!flush_buf()) {
+                                    range_gone = true;
+                                    return false;
+                                }
+                            }
+
+                            // 慢连接实时熔断（未开启严格限速时生效）
+                            if (!limiter || limiter->limit_bps() > STALL_MIN_BPS * 4.0) {
+                                double now = monotonic_seconds();
+                                win.emplace_back(now, conn_bytes);
+                                while (win.size() > 1 && win.front().first < now - STALL_WINDOW_SEC) {
+                                    win.pop_front();
+                                }
+                                if (now - conn_t0 >= STALL_GRACE_SEC) {
+                                    double dt = now - win.front().first;
+                                    if (dt >= 1.5) {
+                                        double rate = static_cast<double>(conn_bytes - win.front().second) / dt;
+                                        double agg = progress.current_rate();
+                                        double dynamic_floor = STALL_MIN_BPS;
+                                        if (agg > 1.5e6) {
+                                            double avg_w = agg / std::max(1, actual_workers);
+                                            dynamic_floor = std::max(STALL_MIN_BPS, std::min(192.0 * 1024.0, avg_w * 0.12));
+                                        }
+                                        if (rate < dynamic_floor) {
+                                            stalled = true;
+                                            stall_kills.fetch_add(1, std::memory_order_relaxed);
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                            return true;
+                        });
+                } catch (const HttpError& e) {
+                    hard_err = true;
+                    err_msg = e.what();
+                }
+
+                // 把残留在缓冲里的数据刷盘
+                flush_buf();
+
+                // 归还/结算段状态
+                bool need_sleep = false;
+                double sleep_sec = 0.0;
+                {
+                    std::lock_guard<std::mutex> lk(sched_mu);
+                    seg->active_workers = std::max(0, seg->active_workers - 1);
+                    if (!seg->done() && !task.hedged && !range_gone && !(opts.stop && opts.stop->load())) {
+                        if (stalled) {
+                            seg->stall_retries += 1;
+                            seg->chain_idx = (seg->chain_idx + 1) % static_cast<int>(chain.size());
+                            if (seg->stall_retries > MAX_SEG_STALL_RETRIES) {
+                                // 降级继续跑但不无限熔断，仅重置重试计数并稍等
+                                seg->stall_retries = 0;
+                                need_sleep = true;
+                                sleep_sec = 0.5;
+                            }
+                        } else if (hard_err || pos < seg->end) {
+                            seg->hard_retries += 1;
+                            seg->chain_idx = (seg->chain_idx + 1) % static_cast<int>(chain.size());
+                            int max_r = std::max(MAX_SEG_HARD_RETRIES, static_cast<int>(chain.size()) * 2);
+                            if (seg->hard_retries > max_r) {
+                                seg->failed = true;
+                            } else {
+                                need_sleep = true;
+                                sleep_sec = std::min(0.25 * (1 << std::min(seg->hard_retries - 1, 3)), 1.0);
+                            }
+                        }
                     }
                 }
-                if (!ok && !(opts.stop && opts.stop->load())) {
-                    std::cout << "\n分片 " << i << " 多次重试仍失败（进度已保留，重新运行可续传）: " << last_err << "\n" << std::flush;
+                if (need_sleep) {
+                    std::this_thread::sleep_for(std::chrono::duration<double>(sleep_sec));
                 }
             }
+
+            CloseHandle(hFile);
         });
     }
 
+    double last_save_t = monotonic_seconds();
     while (true) {
         progress.paint();
-        curl_supervise();
         if (opts.stop && opts.stop->load()) break;
-        bool workers_done = (active_workers.load() == 0);
-        bool curls_empty = false;
-        {
-            std::lock_guard<std::mutex> lk(curl_mu);
-            curls_empty = curl_pool.empty();
+        if (active_worker_cnt.load() == 0) break;
+        double now = monotonic_seconds();
+        if (now - last_save_t >= 1.5) {
+            save_meta();
+            last_save_t = now;
         }
-        if (workers_done && curls_empty) break;
-        if (workers_done && !curls_empty && monotonic_seconds() - last_progress_t > 120.0) {
-            std::cout << "\ncurl 兜底多次尝试无进展，停止兜底（进度已保留，可续传）\n" << std::flush;
-            stop_curls();
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
 
-    stop_curls();
     for (auto& t : workers) {
         if (t.joinable()) t.join();
     }
+    save_meta();
+    progress.paint();
     progress.finish("");
 
     if (opts.stop && opts.stop->load()) return 1;
 
     bool complete = true;
-    for (int i = 0; i < n_chunks; ++i) {
-        auto [s, e] = chunk_range(i, chunk_size, pr->size);
-        if (file_size_or_zero(part_path(workdir, i)) < e - s) {
-            complete = false;
-            break;
+    {
+        std::lock_guard<std::mutex> lk(sched_mu);
+        for (const auto& sg : segments) {
+            if (!sg->done()) {
+                complete = false;
+                break;
+            }
         }
     }
-    if (!complete) return 1;
+    if (!complete) {
+        std::cout << "部分分片未完成（进度已保存到 .fastdl，重新运行可断点续传）\n";
+        return 1;
+    }
 
+    if (file_size_or_zero(data_path) != pr->size) {
+        throw DownloadError("文件大小不符: " + std::to_string(file_size_or_zero(data_path)) +
+                            " != " + std::to_string(pr->size));
+    }
+
+    // 零合并等待：直接原盘原子重命名！
     fs::remove(final_p, ec);
-    merge_parts(final_p, workdir, n_chunks, pr->size);
+    fs::rename(data_path, final_p, ec);
+    if (ec) {
+        fs::copy_file(data_path, final_p, fs::copy_options::overwrite_existing, ec);
+        if (ec) throw DownloadError("移动最终文件失败: " + ec.message());
+    }
+
+    if (stall_kills.load() > 0) {
+        std::cout << "（已自动熔断并换线 " << stall_kills.load() << " 次低速僵死连接）\n";
+    }
 
     // 走了第三方镜像 → 用 GitHub 官方 sha256 校验
     if (probed != url) {
